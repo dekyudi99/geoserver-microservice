@@ -362,8 +362,9 @@ def update_key_type(
     if not api_key:
         raise HTTPException(status_code=404, detail="API Key tidak ditemukan.")
 
+    # Keep key_prefix aligned with the stored hashed secret so get_api_key_by_plain stays valid;
+    # authorization checks use api_key.key_type rather than key_prefix.
     api_key.key_type = body.key_type
-    api_key.key_prefix = "gsvc_pk_" if body.key_type == ApiKeyType.PRIMARY else "gsvc_sk_"
     db.commit()
     clear_key_cache()
 

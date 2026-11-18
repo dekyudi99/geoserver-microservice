@@ -395,27 +395,9 @@ async def clip_raster_coverage(
     if "/" in native_crs:
         native_crs = f"EPSG:{native_crs.split('/')[-1]}"
 
-    # Batas maksimum untuk clip adalah 10 juta pixel
-    subsets, scalefactor, approximate, _ = build_area_wcs_subsets(
-        bbox_wgs84=bbox_clean,
-        origin_x=origin_x,
-        origin_y=origin_y,
-        res_x=res_x,
-        res_y=res_y,
-        native_crs_str=native_crs,
-        axis_labels=desc.get("axis_labels", []),
-        max_pixels=10_000_000
-    )
-
-    if approximate and scalefactor and scalefactor < 0.2:
-        raise HTTPException(
-            status_code=413,
-            detail="Area potongan terlalu besar (> 10 juta pixel). Silakan perkecil area kotak BBox."
-        )
-
     safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in ras.layer_name)
 
-    # 1. Jalur Styled GeoTIFF (WMS GetMap + RGB ColorMap)
+    # 1. Styled GeoTIFF path (WMS GetMap + RGB ColorMap) - runs before WCS raw pixel cap
     if req.styled:
         style_name = None
         if isinstance(ras.symbology, dict):
@@ -443,8 +425,8 @@ async def clip_raster_coverage(
                 "format": "image/geotiff"
             }
             wms_res = geoserver_client._request("GET", wms_path, params=wms_params, timeout=45)
-            content_type = wms_res.headers.get("Content-Type", "")
-            if wms_res.status_code == 200 and "image/geotiff" in content_type and len(wms_res.content) > 500:
+            content_type = (wms_res.headers.get("Content-Type") or "").lower()
+            if wms_res.status_code == 200 and ("geotiff" in content_type or "tiff" in content_type) and len(wms_res.content) > 500:
                 out_bytes = convert_indexed_geotiff_to_rgba(wms_res.content, mask_polygon=req.mask_polygon, symbology=ras.symbology)
                 filename = f"{safe_name}_clip_styled.tif"
                 return StreamingResponse(
@@ -455,7 +437,24 @@ async def clip_raster_coverage(
         except Exception as e:
             logger.warning(f"Styled WMS GetMap failed, falling back to raw WCS with symbology: {e}")
 
-    # 2. Jalur Raw GeoTIFF (WCS GetCoverage)
+    # 2. Raw GeoTIFF / fallback WCS path (10M pixel limit)
+    subsets, scalefactor, approximate, _ = build_area_wcs_subsets(
+        bbox_wgs84=bbox_clean,
+        origin_x=origin_x,
+        origin_y=origin_y,
+        res_x=res_x,
+        res_y=res_y,
+        native_crs_str=native_crs,
+        axis_labels=desc.get("axis_labels", []),
+        max_pixels=10_000_000
+    )
+
+    if approximate and scalefactor and scalefactor < 0.2:
+        raise HTTPException(
+            status_code=413,
+            detail="Requested clip area is too large (> 10 million pixels). Please reduce the BBox area."
+        )
+
     target_coverage_id = desc.get("coverage_id") or coverage_id
     interpolation = INTERPOLATION_NEAREST_URI if scalefactor is not None else None
 

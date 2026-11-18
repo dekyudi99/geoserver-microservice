@@ -87,11 +87,11 @@ def get_workspace(
 
     is_primary = getattr(key, "key_type", None) == ApiKeyType.PRIMARY
     if meta and not is_primary and meta.api_key_id != key.id:
-        raise HTTPException(status_code=403, detail="Anda tidak memiliki akses ke workspace ini.")
+        raise HTTPException(status_code=403, detail="You do not have access to this workspace.")
 
     ws = geoserver_client.get_workspace(ws_name)
     if not ws:
-        raise HTTPException(status_code=404, detail=f"Workspace '{identifier}' tidak ditemukan di GeoServer.")
+        raise HTTPException(status_code=404, detail=f"Workspace '{identifier}' not found in GeoServer.")
 
     hashed_id = encode_id(meta.raw_id) if meta and meta.raw_id is not None else ws_name
     return {
@@ -129,11 +129,11 @@ def get_workspace_layers(
 
     is_primary = getattr(key, "key_type", None) == ApiKeyType.PRIMARY
     if meta and not is_primary and meta.api_key_id != key.id:
-        raise HTTPException(status_code=403, detail="Anda tidak memiliki akses ke workspace ini.")
+        raise HTTPException(status_code=403, detail="You do not have access to this workspace.")
 
     ws_geo = geoserver_client.get_workspace(ws_name)
     if not ws_geo and not meta:
-        raise HTTPException(status_code=404, detail=f"Workspace '{identifier}' tidak ditemukan.")
+        raise HTTPException(status_code=404, detail=f"Workspace '{identifier}' not found.")
 
     result = []
     if layer_type != "raster":
@@ -232,12 +232,6 @@ def create_workspace(
     db: Session = Depends(get_db),
     key = Depends(get_verified_key)
 ):
-    if getattr(key, "key_type", None) != ApiKeyType.PRIMARY:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Hanya PRIMARY key (admin) yang memiliki izin untuk membuat workspace baru."
-        )
-
     display = (body.display_name or body.name_workspace or body.workspace_name or "Workspace").strip()
 
     if body.workspace_name and re.match(r"^[a-zA-Z0-9_\-]+$", body.workspace_name):
@@ -245,13 +239,21 @@ def create_workspace(
     else:
         technical_name = slugify_name(display)
 
-    # 1. Buat di GeoServer
+    existing_meta = db.query(WorkspaceMetadata).filter(WorkspaceMetadata.workspace_name == technical_name).first()
+    is_primary = getattr(key, "key_type", None) == ApiKeyType.PRIMARY
+    if existing_meta and not is_primary and existing_meta.api_key_id != getattr(key, "id", None):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="A workspace with this technical name belongs to another user."
+        )
+
+    # 1. Create in GeoServer
     success = geoserver_client.create_workspace(technical_name)
     if not success:
-        raise HTTPException(status_code=500, detail=f"Gagal membuat workspace '{technical_name}' di GeoServer.")
+        raise HTTPException(status_code=500, detail=f"Failed to create workspace '{technical_name}' in GeoServer.")
 
-    # 2. Simpan atau perbarui metadata di database spasial
-    meta = db.query(WorkspaceMetadata).filter(WorkspaceMetadata.workspace_name == technical_name).first()
+    # 2. Save or update metadata in spatial database
+    meta = existing_meta
     if not meta:
         meta = WorkspaceMetadata(
             id=uuid.uuid4(),
@@ -271,9 +273,9 @@ def create_workspace(
     except Exception as e:
         db.rollback()
         logger.error(f"Error saving WorkspaceMetadata for '{technical_name}': {e}", exc_info=True)
-        # Rollback workspace di GeoServer jika gagal di database
+        # Rollback workspace in GeoServer if database save fails
         geoserver_client.delete_workspace(technical_name, recurse=True)
-        raise HTTPException(status_code=500, detail=f"Gagal menyimpan metadata workspace ke database: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to save workspace metadata: {str(e)}")
 
     hashed_id = encode_id(meta.raw_id) if meta and meta.raw_id is not None else technical_name
 
@@ -288,7 +290,7 @@ def create_workspace(
         "display_name": display,
         "visibility": meta.visibility,
         "created_at": meta.created_at.isoformat() if meta.created_at else None,
-        "detail": f"Workspace '{display}' berhasil dibuat."
+        "detail": f"Workspace '{display}' created successfully."
     }
 
 @router.delete("/{identifier}")
@@ -312,7 +314,7 @@ def delete_workspace(
 
     is_primary = getattr(key, "key_type", None) == ApiKeyType.PRIMARY
     if meta and not is_primary and meta.api_key_id != key.id:
-        raise HTTPException(status_code=403, detail="Anda tidak memiliki izin untuk menghapus workspace ini.")
+        raise HTTPException(status_code=403, detail="You do not have permission to delete this workspace.")
 
     # 1. Hapus dari GeoServer (recurse=True menghapus semua datastore dan coverage store di GeoServer)
     try:
@@ -373,5 +375,5 @@ def delete_workspace(
     display_title = meta.display_name if meta else ws_name
     return {
         "success": True,
-        "detail": f"Workspace '{display_title}' ({ws_name}) dan seluruh layernya berhasil dihapus dari GeoServer dan database."
+        "detail": f"Workspace '{display_title}' ({ws_name}) and all its layers have been deleted from GeoServer and database."
     }

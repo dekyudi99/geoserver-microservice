@@ -108,11 +108,24 @@ def test_workspace_create_no_auth_returns_401():
     resp = client.post("/api/v1/workspaces", json={"workspace_name": "ws_new", "display_name": "New WS"})
     assert resp.status_code == 401
 
-def test_workspace_create_standard_returns_403(mock_db):
+def test_workspace_create_standard_success(mock_db):
     app.dependency_overrides[get_verified_key] = lambda: other_key
-    resp = client.post("/api/v1/workspaces", json={"workspace_name": "ws_new", "display_name": "New WS"})
+    mock_db.query.return_value.filter.return_value.first.return_value = None
+    with patch("app.routes.v1.workspace.geoserver_client.create_workspace", return_value=True):
+        resp = client.post("/api/v1/workspaces", json={"workspace_name": "ws_new", "display_name": "New WS"})
+        assert resp.status_code == 201
+        assert resp.json()["success"] is True
+
+def test_workspace_create_standard_cannot_overwrite_other_user_workspace(mock_db):
+    app.dependency_overrides[get_verified_key] = lambda: other_key
+    mock_db.query.return_value.filter.return_value.first.return_value = WorkspaceMetadata(
+        id=uuid.uuid4(),
+        api_key_id=OWNER_KEY_ID,
+        workspace_name="ws_taken",
+        display_name="Taken WS"
+    )
+    resp = client.post("/api/v1/workspaces", json={"workspace_name": "ws_taken", "display_name": "Taken WS"})
     assert resp.status_code == 403
-    assert "Hanya PRIMARY key" in resp.json()["detail"]
 
 def test_workspace_create_primary_success(mock_db):
     app.dependency_overrides[get_verified_key] = lambda: primary_key

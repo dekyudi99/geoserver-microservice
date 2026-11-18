@@ -154,3 +154,28 @@ def test_raster_stats_inverted_bbox_400():
     assert res.status_code == 400
 
     app.dependency_overrides.clear()
+
+
+def test_raster_clip_styled_huge_area_uses_wms_without_413():
+    def mock_db_session():
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = mock_raster_metadata
+        yield db
+
+    app.dependency_overrides[get_db] = mock_db_session
+    app.dependency_overrides[require_any_key] = lambda: mock_primary_key
+
+    mock_wms_res = MagicMock()
+    mock_wms_res.status_code = 200
+    mock_wms_res.headers = {"Content-Type": "image/tiff"}
+    mock_wms_res.content = b"II*\x00" + b"\x00" * 600
+
+    payload = {"bbox": [100.0, 13.0, 101.0, 14.0], "styled": True}
+    with patch.object(geoserver_client, "describe_coverage", return_value=MOCK_DESCRIBE_COVERAGE), \
+         patch.object(geoserver_client, "_request", return_value=mock_wms_res), \
+         patch("app.routes.v1.raster.convert_indexed_geotiff_to_rgba", return_value=b"RGBTIFF"):
+        res = client.post(f"/api/v1/layers/{RASTER_LAYER_ID}/raster/clip", json=payload)
+        assert res.status_code == 200
+        assert res.content == b"RGBTIFF"
+
+    app.dependency_overrides.clear()
