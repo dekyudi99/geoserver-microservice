@@ -403,6 +403,8 @@ def get_my_layers(
         rasters = ras_q.order_by(RasterMetadata.created_at.desc()).all()
         for r in rasters:
             r_fmt = _detect_file_format(r.file_path, "tif")
+            r_dims = r.dimensions if isinstance(r.dimensions, dict) else {}
+            r_bands = int(r_dims.get("bands") or 1)
             result.append({
                 "id": str(r.id),
                 "type": "raster",
@@ -416,6 +418,9 @@ def get_my_layers(
                 "display_name": r.layer_name,
                 "bbox": r.bbox,
                 "dimensions": r.dimensions,
+                "bands": r_bands,
+                "is_rgb": bool(r_dims.get("is_rgb") or r_bands > 1),
+                "color_mode": r_dims.get("color_mode") or ("rgb" if r_bands >= 3 else ("multiband" if r_bands > 1 else "singleband")),
                 "epsg": r.epsg or 4326,
                 "wms_url": build_dynamic_wms_url(r.workspace_name),
                 "direct_wms_url": build_dynamic_layer_wms_url(r.workspace_name, r.store_name),

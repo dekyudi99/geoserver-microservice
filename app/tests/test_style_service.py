@@ -312,3 +312,128 @@ def test_apply_style_normalizes_legacy_method_names():
             assert symbology["classes"][1]["max"] == 20.0
         finally:
             app.dependency_overrides.clear()
+
+
+def test_extract_colormap_symbology_filters_used_values():
+    cmap = {
+        0: (0, 0, 0, 0),
+        1: (34, 139, 34, 255),
+        2: (0, 119, 190, 255),
+        255: (0, 0, 0, 255),
+    }
+    sym = style_service.extract_colormap_symbology(
+        cmap=cmap,
+        style_name="style_paletted",
+        used_values={1, 2}
+    )
+    assert sym is not None
+    assert sym["style_type"] == "values"
+    assert sym["classification_method"] == "unique_values"
+    assert sym["classes_count"] == 2
+    assert [c["quantity"] for c in sym["classes"]] == [1.0, 2.0]
+    assert sym["classes"][0]["color"] == "#228b22"
+    assert sym["classes"][1]["color"] == "#0077be"
+
+
+def test_write_cog_strips_embedded_colormap_and_preserves_pixels(tmp_path):
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_origin
+    from app.services.ingest.processor import _write_cog
+
+    src_tif = tmp_path / "paletted.tif"
+    dest_tif = tmp_path / "clean_cog.tif"
+    arr = np.array([[1, 2], [2, 1]], dtype=np.uint8)
+
+    with rasterio.open(
+        src_tif,
+        "w",
+        driver="GTiff",
+        height=2,
+        width=2,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=from_origin(100.0, 14.0, 0.01, 0.01),
+    ) as dst:
+        dst.write(arr, 1)
+        dst.write_colormap(1, {1: (255, 0, 0, 255), 2: (0, 255, 0, 255)})
+
+    _write_cog(src_tif, dest_tif, strip_colormap=True, overview_resampling="nearest")
+
+    with rasterio.open(dest_tif) as out:
+        assert out.count == 1
+        assert np.array_equal(out.read(1), arr)
+        try:
+            out_cmap = out.colormap(1)
+        except Exception:
+            out_cmap = None
+        assert not out_cmap
+
+
+def test_process_raster_extracts_1band_palette_and_flags_rgb(tmp_path, monkeypatch):
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_origin
+    from app.services.ingest.processor import IngestProcessor
+    from app.models.ingest_job import IngestJob
+    from app.config.settings import settings
+
+    data_dir = tmp_path / "data_raster"
+    data_dir.mkdir()
+    monkeypatch.setattr(settings, "DATA_RASTER_PATH", str(data_dir))
+
+    # 1. Paletted 1-band GeoTIFF
+    pal_tif = tmp_path / "lulc_palette.tif"
+    with rasterio.open(
+        pal_tif,
+        "w",
+        driver="GTiff",
+        height=2,
+        width=2,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=from_origin(100.0, 14.0, 0.01, 0.01),
+    ) as dst:
+        dst.write(np.array([[1, 3], [3, 1]], dtype=np.uint8), 1)
+        dst.write_colormap(1, {0: (0, 0, 0, 0), 1: (16, 185, 129, 255), 3: (59, 130, 246, 255)})
+
+    mock_db = MagicMock()
+    job1 = IngestJob(id=uuid.uuid4(), owner_id=uuid.uuid4(), workspace_name="ws_test", layer_name="LULC", progress=0)
+
+    with patch.object(geoserver_client, "create_coverage_store", return_value=True), \
+         patch.object(style_service, "apply_style", return_value=ApplyStyleResult({"success": True})) as mock_apply:
+        res1 = IngestProcessor._process_raster(job1, pal_tif, "ws_test", mock_db)
+        assert res1["bands"] == 1
+        assert res1["is_rgb"] is False
+        assert res1["color_mode"] == "palette_extracted"
+        assert res1["symbology"]["classes_count"] == 2
+        assert [c["quantity"] for c in res1["symbology"]["classes"]] == [1.0, 3.0]
+        mock_apply.assert_called_once()
+
+    # 2. Rendered RGB 3-band GeoTIFF
+    rgb_tif = tmp_path / "rendered_rgb.tif"
+    with rasterio.open(
+        rgb_tif,
+        "w",
+        driver="GTiff",
+        height=2,
+        width=2,
+        count=3,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=from_origin(100.0, 14.0, 0.01, 0.01),
+    ) as dst:
+        dst.write(np.full((3, 2, 2), 120, dtype=np.uint8))
+
+    job2 = IngestJob(id=uuid.uuid4(), owner_id=uuid.uuid4(), workspace_name="ws_test", layer_name="Ortho", progress=0)
+
+    with patch.object(geoserver_client, "create_coverage_store", return_value=True), \
+         patch.object(style_service, "apply_style") as mock_apply_rgb:
+        res2 = IngestProcessor._process_raster(job2, rgb_tif, "ws_test", mock_db)
+        assert res2["bands"] == 3
+        assert res2["is_rgb"] is True
+        assert res2["color_mode"] == "rgb"
+        assert res2["symbology"] is None
+        mock_apply_rgb.assert_not_called()

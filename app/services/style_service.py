@@ -205,6 +205,66 @@ class StyleService:
             logger.warning(f"Error parsing raster SLD XML: {e}")
         return None
 
+    def extract_colormap_symbology(
+        self,
+        cmap: Optional[Dict[int, Any]],
+        style_name: str,
+        updated_at: Optional[str] = None,
+        used_values: Optional[set] = None
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Mengonversi embedded TIFF ColorMap {val: (r, g, b[, a])} menjadi struktur
+        symbology v2 (ColorMap type='values') agar bisa dirender ulang oleh GeoServer SLD.
+        """
+        if not cmap or not isinstance(cmap, dict):
+            return None
+
+        candidate_keys = sorted(cmap.keys())
+        if used_values:
+            filtered = [k for k in candidate_keys if k in used_values]
+            if filtered:
+                candidate_keys = filtered
+
+        # SLD raster dibatasi maksimal 256 entri ColorMap
+        candidate_keys = candidate_keys[:256]
+        classes = []
+        for k in candidate_keys:
+            rgba = cmap[k]
+            if not rgba or len(rgba) < 3:
+                continue
+            hex_col = f"#{int(rgba[0]):02x}{int(rgba[1]):02x}{int(rgba[2]):02x}"
+            op = round(float(rgba[3]) / 255.0, 2) if len(rgba) > 3 else 1.0
+            q_val = float(k)
+            classes.append({
+                "min": q_val,
+                "max": q_val,
+                "quantity": q_val,
+                "color": hex_col,
+                "opacity": op,
+                "label": f"Class {k}",
+                "label_edited": False
+            })
+
+        if not classes:
+            return None
+
+        import datetime
+        ts = updated_at or datetime.datetime.now(datetime.timezone.utc).isoformat()
+        return {
+            "layer_kind": "raster",
+            "version": 2,
+            "style_name": style_name,
+            "style_type": "values",
+            "classification_method": "unique_values",
+            "last_auto_method": None,
+            "classes_count": len(classes),
+            "color_ramp": "custom",
+            "preset_id": None,
+            "breaks": None,
+            "classes": classes,
+            "updated_at": ts
+        }
+
     def generate_vector_sld(
         self,
         style_name: str,

@@ -567,45 +567,32 @@ def get_raster_info(
                     cmap = None
 
                 if cmap and isinstance(cmap, dict) and len(cmap) > 0:
-                    classes = []
-                    sorted_keys = sorted(cmap.keys())
-                    for k in sorted_keys:
-                        rgba = cmap[k]
-                        hex_col = f"#{rgba[0]:02x}{rgba[1]:02x}{rgba[2]:02x}"
-                        op = round(rgba[3] / 255.0, 2) if len(rgba) > 3 else 1.0
-                        classes.append({
-                            "min": float(k),
-                            "max": float(k),
-                            "quantity": float(k),
-                            "color": hex_col,
-                            "opacity": op,
-                            "label": f"Class {k}",
-                            "label_edited": False
-                        })
-                    if classes:
-                        active_symbology = {
-                            "layer_kind": "raster",
-                            "version": 2,
-                            "style_name": f"embedded_{raster_obj.store_name}",
-                            "style_type": "values",
-                            "classification_method": "unique_values",
-                            "last_auto_method": None,
-                            "classes_count": len(classes),
-                            "color_ramp": "custom",
-                            "preset_id": None,
-                            "breaks": None,
-                            "classes": classes,
-                            "updated_at": raster_obj.created_at.isoformat() if raster_obj.created_at else None
-                        }
-                        if raster_obj.symbology is None:
-                            try:
-                                raster_obj.symbology = active_symbology
-                                db.commit()
-                            except Exception as commit_err:
-                                db.rollback()
-                                logger.warning(f"Gagal commit colormap TIFF ke DB: {commit_err}")
+                    active_symbology = style_service.extract_colormap_symbology(
+                        cmap=cmap,
+                        style_name=f"embedded_{raster_obj.store_name}",
+                        updated_at=raster_obj.created_at.isoformat() if raster_obj.created_at else None
+                    )
+                    if active_symbology and raster_obj.symbology is None:
+                        try:
+                            raster_obj.symbology = active_symbology
+                            db.commit()
+                        except Exception as commit_err:
+                            db.rollback()
+                            logger.warning(f"Gagal commit colormap TIFF ke DB: {commit_err}")
         except Exception as tiff_err:
             logger.warning(f"Gagal mendeteksi embedded colormap TIFF untuk raster {raster_obj.id}: {tiff_err}")
+
+    dims = dict(raster_obj.dimensions) if isinstance(raster_obj.dimensions, dict) else {}
+    band_count = dims.get("bands")
+    if band_count is None and raster_obj.file_path and os.path.exists(raster_obj.file_path):
+        try:
+            with rasterio.open(raster_obj.file_path) as src:
+                band_count = src.count
+        except Exception:
+            band_count = 1
+    band_count = int(band_count or 1)
+    is_rgb = bool(dims.get("is_rgb") or band_count > 1)
+    color_mode = dims.get("color_mode") or ("rgb" if band_count >= 3 else ("multiband" if band_count > 1 else "singleband"))
 
     return {
         "id": str(raster_obj.id),
@@ -615,6 +602,9 @@ def get_raster_info(
         "statistics_error": statistics_error,
         "saved_symbology": active_symbology,
         "dimensions": raster_obj.dimensions,
+        "bands": band_count,
+        "is_rgb": is_rgb,
+        "color_mode": color_mode,
         "bbox": raster_obj.bbox
     }
 

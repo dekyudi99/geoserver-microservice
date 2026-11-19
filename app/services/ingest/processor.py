@@ -40,13 +40,47 @@ def force_multi_geometry(geom):
         return MultiPoint([geom])
     return geom
 
-def _write_cog(src_path: Path, dest_path: Path) -> None:
+def _write_cog(
+    src_path: Path,
+    dest_path: Path,
+    strip_colormap: bool = False,
+    overview_resampling: str = "average"
+) -> None:
     """Tulis GeoTIFF sebagai Cloud Optimized GeoTIFF (tiled + overview) agar tile cepat dirender GeoServer."""
+    tmp_clean_path: Optional[Path] = None
+    source_for_cog = src_path
     try:
-        rio_copy(src_path, dest_path, driver="COG", compress="DEFLATE", blocksize=512, overview_resampling="average")
+        if strip_colormap:
+            # Tulis ulang 1-band tanpa Color Table agar GeoServer memakai SLD ColorMap secara bersih
+            fd, tmp_name = tempfile.mkstemp(suffix=".tif", prefix="nocmap_")
+            os.close(fd)
+            tmp_clean_path = Path(tmp_name)
+            with rasterio.open(src_path) as src:
+                profile = src.profile.copy()
+                profile.pop("photometric", None)
+                profile.update(count=1, driver="GTiff")
+                with rasterio.open(tmp_clean_path, "w", **profile) as dst:
+                    for _, win in src.block_windows(1):
+                        dst.write(src.read(1, window=win), 1, window=win)
+            source_for_cog = tmp_clean_path
+
+        rio_copy(
+            source_for_cog,
+            dest_path,
+            driver="COG",
+            compress="DEFLATE",
+            blocksize=512,
+            overview_resampling=overview_resampling
+        )
     except Exception as cog_err:
         logger.warning(f"Konversi COG gagal, menyalin berkas apa adanya: {cog_err}")
-        shutil.copy2(src_path, dest_path)
+        shutil.copy2(source_for_cog, dest_path)
+    finally:
+        if tmp_clean_path and tmp_clean_path.exists():
+            try:
+                tmp_clean_path.unlink()
+            except Exception:
+                pass
 
 class IngestProcessor:
     @staticmethod
@@ -119,20 +153,48 @@ class IngestProcessor:
         job.progress = min(job.progress + 15, 85)
         db.commit()
 
-        # 1. Validasi CRS menggunakan rasterio
+        # 1. Validasi CRS & deteksi band / embedded colormap menggunakan rasterio
+        embedded_cmap = None
+        used_values = None
         with rasterio.open(path) as src:
             if not src.crs:
                 raise ValueError("Berkas GeoTIFF tidak memiliki CRS / Spatial Reference System yang valid.")
+            src_crs = src.crs
             epsg = src.crs.to_epsg() or 4326
             bounds = src.bounds
             width, height = src.width, src.height
             count = src.count
+            if count == 1:
+                try:
+                    raw_cmap = src.colormap(1)
+                    if raw_cmap and isinstance(raw_cmap, dict) and len(raw_cmap) > 0:
+                        embedded_cmap = raw_cmap
+                        import numpy as np
+                        vals_set = set()
+                        for _, win in src.block_windows(1):
+                            blk = src.read(1, window=win, masked=True)
+                            comp = blk.compressed()
+                            if comp.size > 0:
+                                vals_set.update(int(v) for v in np.unique(comp))
+                            if len(vals_set) > 256:
+                                break
+                        if vals_set:
+                            used_values = vals_set
+                except Exception as cmap_err:
+                    logger.debug(f"Tidak ada embedded colormap pada band 1: {cmap_err}")
 
         # 2. Simpan fisik ke direktori data_raster bersama dengan geoserver_name unik
         dest_filename = f"{geoserver_name}.tif"
         os.makedirs(settings.DATA_RASTER_PATH, exist_ok=True)
         dest_file = Path(settings.DATA_RASTER_PATH) / dest_filename
-        _write_cog(path, dest_file)
+
+        has_extracted_palette = bool(count == 1 and embedded_cmap)
+        if has_extracted_palette:
+            _write_cog(path, dest_file, strip_colormap=True, overview_resampling="nearest")
+            color_mode = "palette_extracted"
+        else:
+            _write_cog(path, dest_file)
+            color_mode = "rgb" if count >= 3 else ("multiband" if count > 1 else "singleband")
 
         # 3. Publish ke GeoServer CoverageStore
         store_name = f"store_{geoserver_name}"
@@ -145,11 +207,40 @@ class IngestProcessor:
         if not success:
             raise RuntimeError(f"Gagal mempublikasikan CoverageStore '{store_name}' ke GeoServer.")
 
+        # 3b. Jika 1-band ber-ColorMap, ekstrak menjadi SLD values & terapkan ke GeoServer
+        symbology_meta = None
+        if has_extracted_palette:
+            layer_style_name = f"style_{store_name}"
+            extracted_sym = style_service.extract_colormap_symbology(
+                cmap=embedded_cmap,
+                style_name=layer_style_name,
+                used_values=used_values
+            )
+            if extracted_sym and extracted_sym.get("classes"):
+                try:
+                    sld_xml = style_service.generate_raster_sld(
+                        style_name=layer_style_name,
+                        color_entries=extracted_sym["classes"],
+                        style_type="values"
+                    )
+                    apply_res = style_service.apply_style(
+                        workspace=workspace_name,
+                        layer_name=store_name,
+                        style_name=layer_style_name,
+                        sld_xml=sld_xml
+                    )
+                    if apply_res and apply_res.get("success"):
+                        symbology_meta = extracted_sym
+                    else:
+                        logger.warning(f"Style colormap gagal diterapkan untuk '{store_name}': {apply_res}")
+                except Exception as style_err:
+                    logger.warning(f"Gagal menerapkan SLD dari embedded colormap '{store_name}': {style_err}")
+
         # 4. Catat Metadata Raster dengan Bbox WGS84 (EPSG:4326)
         try:
             from rasterio.warp import transform_bounds
-            if src.crs and str(src.crs).upper() not in ("EPSG:4326", "WGS 84", "OGC:CRS84"):
-                wgs_b = transform_bounds(src.crs, "EPSG:4326", bounds.left, bounds.bottom, bounds.right, bounds.top)
+            if src_crs and str(src_crs).upper() not in ("EPSG:4326", "WGS 84", "OGC:CRS84"):
+                wgs_b = transform_bounds(src_crs, "EPSG:4326", bounds.left, bounds.bottom, bounds.right, bounds.top)
                 bbox_dict = {
                     "minx": float(wgs_b[0]),
                     "miny": float(wgs_b[1]),
@@ -173,6 +264,13 @@ class IngestProcessor:
             }
 
         wms_url = f"{settings.GEOSERVER_WMS_URL}/{workspace_name}/wms"
+        dims_payload = {
+            "width": width,
+            "height": height,
+            "bands": count,
+            "color_mode": color_mode,
+            "is_rgb": count > 1
+        }
 
         raster_meta = RasterMetadata(
             api_key_id=job.owner_id,
@@ -182,8 +280,8 @@ class IngestProcessor:
             file_path=str(dest_file),
             epsg=epsg,
             bbox=bbox_dict,
-            dimensions={"width": width, "height": height, "bands": count},
-
+            dimensions=dims_payload,
+            symbology=symbology_meta,
         )
         db.add(raster_meta)
         db.commit()
@@ -198,7 +296,11 @@ class IngestProcessor:
             "title": target_display_name,
             "epsg": epsg,
             "bbox": bbox_dict,
-            "dimensions": {"width": width, "height": height, "bands": count},
+            "dimensions": dims_payload,
+            "bands": count,
+            "is_rgb": count > 1,
+            "color_mode": color_mode,
+            "symbology": symbology_meta,
             "wms_url": wms_url
         }
 
