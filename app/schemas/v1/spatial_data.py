@@ -75,7 +75,23 @@ class FeatureQueryRequest(BaseModel):
     page_size: int = Field(default=50, ge=1, le=500)
     sort: Optional[List[FeatureSortItem]] = None
     filters: Optional[List[FeatureFilterItem]] = None
+    cql_expression: Optional[str] = None
     bbox: Optional[List[float]] = None
+
+class FeatureVerifyCqlRequest(BaseModel):
+    cql_expression: str = Field(..., min_length=1, max_length=2000)
+
+class FeatureVerifyCqlResponse(BaseModel):
+    valid: bool
+    normalized_cql: Optional[str] = None
+    matched_count: Optional[int] = None
+    message: str
+
+class UniqueValuesResponse(BaseModel):
+    layer_id: str
+    column: str
+    values: List[Any]
+    has_more: bool = False
 
 class ColumnSchemaItem(BaseModel):
     name: str
@@ -108,6 +124,7 @@ class FeatureQueryResponse(BaseModel):
     total_pages: int
     columns: List[str]
     rows: List[FeatureQueryRow]
+    normalized_cql: Optional[str] = None
 
 class FeatureIdentifyRequest(BaseModel):
     lng: float

@@ -14,6 +14,7 @@ from app.services.cql_builder import (
     build_cql,
     build_sort_by,
     build_identify_cql,
+    parse_cql_expression,
     CqlBuildError
 )
 from app.routes.v1.features import invalidate_schema_cache
@@ -456,5 +457,160 @@ def test_geoserver_timeout_maps_to_504():
         res = client.get(f"/api/v1/layers/{VECTOR_LAYER_UUID}/schema")
         assert res.status_code == 504
         assert "timeout" in res.json()["detail"].lower()
+
+    app.dependency_overrides.clear()
+
+
+# ============================================================================
+# 5. TESTS FOR CQL EXPRESSION PARSER, VERIFY-CQL, AND UNIQUE VALUES
+# ============================================================================
+
+def test_parse_cql_expression_complex_boolean_and_operators():
+    expr = '("name" = \'Changwat Auttaradit\' OR "category" LIKE \'Agri_%\') AND NOT ("area" <= 10 OR "is_active" = false) AND "created_date" IS NOT NULL'
+    cql = parse_cql_expression(expr, MOCK_SCHEMA)
+    assert "(name = 'Changwat Auttaradit')" in cql
+    assert "(category LIKE 'Agri_%')" in cql
+    assert "(NOT ((area <= 10) OR (is_active = false)))" in cql
+    assert "(created_date IS NOT NULL)" in cql
+
+
+def test_parse_cql_expression_in_and_escapes():
+    expr = "\"name\" IN ('Bangkok', 'O''Connor') AND \"area\" <> 0"
+    cql = parse_cql_expression(expr, MOCK_SCHEMA)
+    assert "(name IN ('Bangkok', 'O''Connor'))" in cql
+    assert "(area <> 0)" in cql
+
+
+def test_parse_cql_expression_rejects_injection_and_invalid_cols():
+    for bad_expr in [
+        "\"name\" = 'a'; DROP TABLE users;",
+        "\"name\" = 'a' -- comment",
+        "\"password\" = 'secret'",
+        "\"geometry\" = 'POINT(0 0)'",
+        "\"gid\" = 1",
+        "\"area\" > 'not_num'",
+        "(\"name\" = 'unclosed'",
+        "\"name\" = 'unterminated",
+    ]:
+        with pytest.raises(CqlBuildError):
+            parse_cql_expression(bad_expr, MOCK_SCHEMA)
+
+
+def test_verify_cql_endpoint():
+    def mock_db_session():
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = mock_vector_layer
+        yield db
+
+    app.dependency_overrides[get_db] = mock_db_session
+    app.dependency_overrides[require_any_key] = lambda: mock_primary_key
+
+    mock_dft = {
+        "featureTypes": [{
+            "typeName": "vec_test_table",
+            "properties": [
+                {"name": "gid", "type": "xsd:long", "localType": "long", "nillable": False},
+                {"name": "title", "type": "xsd:string", "localType": "string", "nillable": True},
+                {"name": "geometry", "type": "gml:Geometry", "localType": "Geometry", "nillable": True}
+            ]
+        }]
+    }
+
+    with patch.object(geoserver_client, "describe_feature_type", return_value=mock_dft), \
+         patch("app.routes.v1.features._check_db_pk", return_value="gid"), \
+         patch.object(geoserver_client, "get_features", return_value={"numberMatched": 42}):
+        res = client.post(
+            f"/api/v1/layers/{VECTOR_LAYER_UUID}/features/verify-cql",
+            json={"cql_expression": "\"title\" LIKE 'Agri%'"}
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["valid"] is True
+        assert data["matched_count"] == 42
+        assert data["normalized_cql"] == "(title LIKE 'Agri%')"
+
+        bad_res = client.post(
+            f"/api/v1/layers/{VECTOR_LAYER_UUID}/features/verify-cql",
+            json={"cql_expression": "\"unknown_col\" = 'x'"}
+        )
+        assert bad_res.status_code == 400
+
+    app.dependency_overrides.clear()
+
+
+def test_unique_values_endpoint_and_route_precedence():
+    def mock_db_session():
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = mock_vector_layer
+        yield db
+
+    app.dependency_overrides[get_db] = mock_db_session
+    app.dependency_overrides[require_any_key] = lambda: mock_primary_key
+
+    mock_dft = {
+        "featureTypes": [{
+            "typeName": "vec_test_table",
+            "properties": [
+                {"name": "gid", "type": "xsd:long", "localType": "long", "nillable": False},
+                {"name": "title", "type": "xsd:string", "localType": "string", "nillable": True},
+                {"name": "geometry", "type": "gml:Geometry", "localType": "Geometry", "nillable": True}
+            ]
+        }]
+    }
+
+    mock_conn = MagicMock()
+    mock_conn.__enter__.return_value = mock_conn
+    mock_conn.execute.return_value.fetchall.return_value = [("Alpha",), ("Beta",), ("Gamma",)]
+
+    with patch.object(geoserver_client, "describe_feature_type", return_value=mock_dft), \
+         patch("app.routes.v1.features._check_db_pk", return_value="gid"), \
+         patch("app.routes.v1.features.spatial_engine.connect", return_value=mock_conn):
+        res = client.get(f"/api/v1/layers/{VECTOR_LAYER_UUID}/features/unique-values?column=title&limit=2")
+        assert res.status_code == 200
+        data = res.json()
+        assert data["column"] == "title"
+        assert data["values"] == ["Alpha", "Beta"]
+        assert data["has_more"] is True
+
+        bad_col = client.get(f"/api/v1/layers/{VECTOR_LAYER_UUID}/features/unique-values?column=geometry")
+        assert bad_col.status_code == 400
+
+    app.dependency_overrides.clear()
+
+
+def test_query_features_with_cql_expression_returns_normalized_cql():
+    def mock_db_session():
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = mock_vector_layer
+        yield db
+
+    app.dependency_overrides[get_db] = mock_db_session
+    app.dependency_overrides[require_any_key] = lambda: mock_primary_key
+
+    mock_dft = {
+        "featureTypes": [{
+            "typeName": "vec_test_table",
+            "properties": [
+                {"name": "gid", "type": "xsd:long", "localType": "long", "nillable": False},
+                {"name": "title", "type": "xsd:string", "localType": "string", "nillable": True},
+                {"name": "geometry", "type": "gml:Geometry", "localType": "Geometry", "nillable": True}
+            ]
+        }]
+    }
+
+    with patch.object(geoserver_client, "describe_feature_type", return_value=mock_dft), \
+         patch("app.routes.v1.features._check_db_pk", return_value="gid"), \
+         patch.object(geoserver_client, "get_features", side_effect=[
+             {"numberMatched": 1},
+             {"features": [{"id": "vec_test_table.1", "properties": {"title": "Agri"}}]}
+         ]):
+        res = client.post(
+            f"/api/v1/layers/{VECTOR_LAYER_UUID}/features/query",
+            json={"page": 1, "page_size": 100, "cql_expression": "\"title\" = 'Agri'"}
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["normalized_cql"] == "(title = 'Agri')"
+        assert data["total"] == 1
 
     app.dependency_overrides.clear()

@@ -18,12 +18,16 @@ from ...services.cql_builder import (
     build_cql,
     build_sort_by,
     build_identify_cql,
+    parse_cql_expression,
     CqlBuildError
 )
 from ...schemas.v1.spatial_data import (
     FeatureQueryRequest,
     FeatureQueryResponse,
     FeatureQueryRow,
+    FeatureVerifyCqlRequest,
+    FeatureVerifyCqlResponse,
+    UniqueValuesResponse,
     FeatureIdentifyRequest,
     FeatureIdentifyResponse,
     LayerSchemaResponse,
@@ -202,7 +206,8 @@ def query_layer_features(
             filters=filter_dicts,
             schema=schema_dicts,
             bbox=req.bbox,
-            geom_column=schema_res.geom_column
+            geom_column=schema_res.geom_column,
+            cql_expression=req.cql_expression
         )
     except CqlBuildError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -272,7 +277,8 @@ def query_layer_features(
         page_size=req.page_size,
         total_pages=total_pages,
         columns=non_geom_cols,
-        rows=rows
+        rows=rows,
+        normalized_cql=cql_filter
     )
 
 @router.post("/{layer_id}/features/identify", response_model=FeatureIdentifyResponse, dependencies=[Depends(rate_limit("read"))])
@@ -396,6 +402,119 @@ def identify_layer_features(
         count=len(out_features),
         features=out_features
     )
+
+@router.get("/{layer_id}/features/unique-values", response_model=UniqueValuesResponse, dependencies=[Depends(rate_limit("read"))])
+def get_layer_unique_values(
+    layer_id: str,
+    column: str = Query(..., min_length=1, max_length=100),
+    search: Optional[str] = Query(default=None, max_length=200),
+    limit: int = Query(default=200, ge=1, le=500),
+    db: Session = Depends(get_db),
+    caller: ApiKey = Depends(require_any_key)
+):
+    """
+    Mengambil daftar nilai unik (DISTINCT) dari sebuah kolom atribut layer vector
+    untuk keperluan Filter / Select by Attributes ('Get Unique Values' & 'Go To').
+    """
+    vec = _get_vector_or_404_403(layer_id, db, caller)
+    schema_res = _fetch_layer_schema(vec)
+
+    col_lower = column.strip().lower()
+    matched_col = None
+    for c in schema_res.columns:
+        if c.name.lower() == col_lower:
+            if c.is_geometry or c.is_pk or c.hidden:
+                raise HTTPException(status_code=400, detail=f"Kolom '{column}' tidak dapat diambil nilai uniknya.")
+            matched_col = c.name
+            break
+
+    if not matched_col:
+        raise HTTPException(status_code=400, detail=f"Kolom '{column}' tidak ditemukan pada skema layer.")
+
+    safe_tbl = vec.table_name.replace('"', '""')
+    safe_col = matched_col.replace('"', '""')
+
+    params: Dict[str, Any] = {"lim": limit + 1}
+    where_clauses = [f'"{safe_col}" IS NOT NULL']
+    if search and search.strip():
+        escaped_search = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where_clauses.append(f'CAST("{safe_col}" AS TEXT) ILIKE :search_pat ESCAPE \'\\\'')
+        params["search_pat"] = f"%{escaped_search}%"
+
+    sql = text(
+        f'SELECT DISTINCT "{safe_col}" AS val '
+        f'FROM "public"."{safe_tbl}" '
+        f'WHERE {" AND ".join(where_clauses)} '
+        f'ORDER BY "{safe_col}" ASC '
+        f'LIMIT :lim'
+    )
+
+    try:
+        with spatial_engine.connect() as conn:
+            raw_rows = conn.execute(sql, params).fetchall()
+    except Exception as exc:
+        logger.exception(f"Error fetching unique values for {vec.table_name}.{matched_col}: {exc}")
+        raise HTTPException(status_code=500, detail="Gagal mengambil daftar nilai unik kolom.") from exc
+
+    has_more = len(raw_rows) > limit
+    values: List[Any] = []
+    for row in raw_rows[:limit]:
+        v = row[0]
+        if hasattr(v, "isoformat"):
+            values.append(v.isoformat())
+        elif isinstance(v, (int, float, bool, str)):
+            values.append(v)
+        else:
+            values.append(str(v))
+
+    return UniqueValuesResponse(
+        layer_id=str(vec.id),
+        column=matched_col,
+        values=values,
+        has_more=has_more
+    )
+
+
+@router.post("/{layer_id}/features/verify-cql", response_model=FeatureVerifyCqlResponse, dependencies=[Depends(rate_limit("read"))])
+def verify_layer_cql(
+    layer_id: str,
+    req: FeatureVerifyCqlRequest,
+    db: Session = Depends(get_db),
+    caller: ApiKey = Depends(require_any_key)
+):
+    """
+    Memvalidasi sintaks dan keamanan ekspresi CQL WHERE sekaligus mengecek
+    jumlah fitur yang cocok ke GeoServer WFS (resultType=hits).
+    """
+    vec = _get_vector_or_404_403(layer_id, db, caller)
+    schema_res = _fetch_layer_schema(vec)
+    schema_dicts = [c.model_dump() for c in schema_res.columns]
+
+    try:
+        normalized_cql = parse_cql_expression(req.cql_expression, schema_dicts)
+    except CqlBuildError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        hits_res = geoserver_client.get_features(
+            vec.workspace_name,
+            vec.table_name,
+            resultType="hits",
+            cql_filter=normalized_cql
+        )
+        matched_count = int(hits_res.get("numberMatched", 0))
+    except requests.Timeout as exc:
+        raise HTTPException(status_code=504, detail="GeoServer WFS hits timeout (30s).") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Ekspresi gagal dijalankan di GeoServer: {exc}") from exc
+
+    return FeatureVerifyCqlResponse(
+        valid=True,
+        normalized_cql=normalized_cql,
+        matched_count=matched_count,
+        message=f"The expression was successfully verified ({matched_count} features matched)."
+    )
+
 
 @router.get("/{layer_id}/features/{fid:path}", dependencies=[Depends(rate_limit("read"))])
 def get_single_feature(
