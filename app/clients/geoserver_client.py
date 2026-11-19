@@ -287,6 +287,47 @@ class GeoServerClient:
             return res_global.text
         return None
 
+    def upload_style_resource(
+        self,
+        filename: str,
+        content: bytes,
+        workspace_name: Optional[str] = None,
+        content_type: str = "image/svg+xml"
+    ) -> bool:
+        """Mengunggah aset resource style (seperti ikon .svg) ke global atau workspace styles folder."""
+        safe_name = os.path.basename(filename)
+        path = (
+            f"/rest/resource/workspaces/{workspace_name}/styles/{safe_name}"
+            if workspace_name
+            else f"/rest/resource/styles/{safe_name}"
+        )
+        res = self._request("PUT", path, headers={"Content-Type": content_type}, data=content)
+        if res.status_code not in (200, 201):
+            logger.warning(f"Failed to upload style resource '{path}': HTTP {res.status_code}")
+            return False
+        return True
+
+    def sync_svg_assets(self, assets_dir: str, workspace_name: Optional[str] = None) -> None:
+        """Menyinkronkan seluruh ikon .svg dari app/assets ke global styles dan/atau workspace styles."""
+        if not os.path.exists(assets_dir):
+            return
+        svg_files = [f for f in os.listdir(assets_dir) if f.lower().endswith(".svg")]
+        if not svg_files:
+            return
+
+        target_workspaces = [workspace_name] if workspace_name else [
+            ws.get("name") for ws in self.get_workspaces() if ws.get("name")
+        ]
+
+        for filename in svg_files:
+            file_path = os.path.join(assets_dir, filename)
+            with open(file_path, "rb") as fp:
+                content = fp.read()
+            if not workspace_name:
+                self.upload_style_resource(filename, content)
+            for ws in target_workspaces:
+                self.upload_style_resource(filename, content, workspace_name=ws)
+
     def create_or_update_style(self, style_name: str, sld_xml: str, workspace_name: Optional[str] = None) -> bool:
         clean_name = os.path.splitext(style_name)[0].replace('.', '_')
         prefix = f"/rest/workspaces/{workspace_name}" if workspace_name else "/rest"

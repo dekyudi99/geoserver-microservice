@@ -450,6 +450,19 @@ class StyleService:
         old_sld = None
 
         if sld_xml:
+            # Pastikan aset SVG yang direferensikan oleh SLD tersedia di folder styles workspace terkait
+            if workspace:
+                assets_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "assets"))
+                for svg_ref in set(re.findall(r'xlink:href="([^"]+\.svg)"', sld_xml, flags=re.IGNORECASE)):
+                    safe_svg = os.path.basename(svg_ref)
+                    svg_path = os.path.join(assets_dir, safe_svg)
+                    if os.path.isfile(svg_path):
+                        try:
+                            with open(svg_path, "rb") as fp:
+                                geoserver_client.upload_style_resource(safe_svg, fp.read(), workspace_name=workspace)
+                        except Exception as svg_exc:
+                            logger.warning(f"Gagal menyinkronkan aset SVG '{safe_svg}' ke workspace '{workspace}': {svg_exc}")
+
             try:
                 existed_before = geoserver_client.style_exists(clean_style, workspace_name=workspace)
                 if existed_before:

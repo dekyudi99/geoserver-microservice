@@ -53,22 +53,10 @@ def startup_event():
         logger.warning(f"Could not update stale ingest jobs: {e}")
 
     try:
-        import requests
+        from .clients.geoserver_client import geoserver_client
         assets_folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
-        if os.path.exists(assets_folder):
-            for f in os.listdir(assets_folder):
-                if f.lower().endswith(".svg"):
-                    f_path = os.path.join(assets_folder, f)
-                    with open(f_path, "rb") as fp:
-                        content = fp.read()
-                    requests.put(
-                        f"{settings.GEOSERVER_URL.rstrip('/')}/rest/resource/styles/{f}",
-                        data=content,
-                        headers={"Content-Type": "image/svg+xml"},
-                        auth=(settings.GEOSERVER_USER, settings.GEOSERVER_PASS),
-                        timeout=5
-                    )
-            logger.info("SVG style assets synchronized to GeoServer resource store.")
+        geoserver_client.sync_svg_assets(assets_folder)
+        logger.info("SVG style assets synchronized to GeoServer global and workspace resource stores.")
     except Exception as e:
         logger.warning(f"Could not synchronize SVG assets to GeoServer: {e}")
 

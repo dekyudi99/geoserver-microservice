@@ -191,6 +191,35 @@ def test_apply_style_rollback_deletes_new_style_on_assign_failure():
         # Verify rollback called delete_style on newly created style
         mock_delete.assert_called_with("style_test", workspace_name="ws_test", recurse=False)
 
+
+def test_apply_style_syncs_referenced_svg_into_workspace_styles():
+    svg_sld = (
+        '<StyledLayerDescriptor><NamedLayer><UserStyle><FeatureTypeStyle><Rule>'
+        '<PointSymbolizer><Graphic><ExternalGraphic>'
+        '<OnlineResource xlink:href="bridge-two-svgrepo-com.svg"/>'
+        '<Format>image/svg+xml</Format>'
+        '</ExternalGraphic></Graphic></PointSymbolizer>'
+        '</Rule></FeatureTypeStyle></UserStyle></NamedLayer></StyledLayerDescriptor>'
+    )
+    with patch.object(geoserver_client, "upload_style_resource", return_value=True) as mock_upload_svg, \
+         patch.object(geoserver_client, "style_exists", return_value=False), \
+         patch.object(geoserver_client, "create_or_update_style", return_value=True), \
+         patch.object(geoserver_client, "assign_style_to_layer", return_value=True), \
+         patch.object(geoserver_client, "truncate_gwc_layer", return_value=True):
+
+        res = style_service.apply_style(
+            workspace="ws_flowgis_ba3523",
+            layer_name="bridge_layer",
+            style_name="style_bridge",
+            sld_xml=svg_sld,
+        )
+        assert res.success is True
+        mock_upload_svg.assert_called_once()
+        args, kwargs = mock_upload_svg.call_args
+        assert args[0] == "bridge-two-svgrepo-com.svg"
+        assert b"<svg" in args[1]
+        assert kwargs.get("workspace_name") == "ws_flowgis_ba3523"
+
 # ---------------------------------------------------------
 # 3. Tests for Security & Router Validation
 # ---------------------------------------------------------
