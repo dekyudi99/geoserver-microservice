@@ -15,7 +15,7 @@ from ...clients.geoserver_client import geoserver_client
 from ...config.database import get_db, spatial_engine
 from sqlalchemy import text
 from ...config.settings import settings
-from ...schemas.v1.spatial_data import VectorPublishResponse, RasterPublishResponse
+from ...schemas.v1.spatial_data import VectorPublishResponse, RasterPublishResponse, LayerUpdateRequest
 from ...models.api_key import ApiKey, ApiKeyType
 from ...models.spatial_data import VectorLayer, RasterMetadata, WorkspaceMetadata
 from ...services.hash_id import encode_id, resolve_workspace
@@ -1183,6 +1183,78 @@ def set_service_mode(
         "gwc_ready": bool(target_obj.gwc_ready),
         "gwc_url": build_dynamic_gwc_url(),
         "message": f"Mode tampilan layer '{lyr_name}' berhasil diubah ke {target_obj.service_mode.upper()}."
+    }
+
+
+@router.patch("/{layer_id}", status_code=status.HTTP_200_OK)
+def update_layer_metadata(
+    layer_id: str,
+    payload: LayerUpdateRequest,
+    db: Session = Depends(get_db),
+    caller: ApiKey = Depends(require_any_key)
+):
+    """
+    Memperbarui display_name (layer_name) di database tanpa mengubah nama teknis GeoServer
+    (table_name / store_name) agar URL WMS/WMTS/WFS/WCS tidak terputus.
+    """
+    try:
+        layer_uuid = uuid.UUID(str(layer_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=400, detail="layer_id tidak valid.") from exc
+
+    new_display = (payload.display_name or "").strip()
+    if not new_display:
+        raise HTTPException(status_code=400, detail="display_name tidak boleh kosong.")
+
+    target_obj = None
+    layer_kind = payload.layer_kind
+
+    if layer_kind == "raster":
+        target_obj = db.query(RasterMetadata).filter(RasterMetadata.id == layer_uuid).first()
+    elif layer_kind == "vector":
+        target_obj = db.query(VectorLayer).filter(VectorLayer.id == layer_uuid).first()
+    else:
+        target_obj = db.query(RasterMetadata).filter(RasterMetadata.id == layer_uuid).first()
+        if not target_obj:
+            target_obj = db.query(VectorLayer).filter(VectorLayer.id == layer_uuid).first()
+            if target_obj:
+                layer_kind = "vector"
+        else:
+            layer_kind = "raster"
+
+    if not target_obj:
+        raise HTTPException(status_code=404, detail="Layer tidak ditemukan.")
+
+    if target_obj.api_key_id != caller.id and caller.key_type != ApiKeyType.PRIMARY:
+        raise HTTPException(status_code=403, detail="Anda tidak memiliki izin mengubah layer ini.")
+
+    target_obj.layer_name = new_display
+    db.commit()
+    db.refresh(target_obj)
+
+    geoserver_name = target_obj.store_name if isinstance(target_obj, RasterMetadata) else target_obj.table_name
+
+    log_action(
+        db=db,
+        api_key=caller,
+        action="UPDATE_LAYER",
+        resource_type="LAYER",
+        resource_id=str(layer_uuid),
+        resource_name=geoserver_name,
+        status="SUCCESS",
+        detail=f"display_name updated to '{new_display}'"
+    )
+
+    return {
+        "success": True,
+        "id": str(target_obj.id),
+        "layer_id": str(target_obj.id),
+        "display_name": target_obj.layer_name,
+        "layer_name": target_obj.layer_name,
+        "geoserver_name": geoserver_name,
+        "workspace_name": target_obj.workspace_name,
+        "layer_kind": layer_kind,
+        "message": f"Nama tampilan layer berhasil diubah menjadi '{target_obj.layer_name}'."
     }
 
 

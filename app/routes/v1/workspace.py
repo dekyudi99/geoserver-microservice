@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, status, Depends, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from ...clients.geoserver_client import geoserver_client
-from ...schemas.v1.spatial_data import WorkspaceCreateRequest
+from ...schemas.v1.spatial_data import WorkspaceCreateRequest, WorkspaceUpdateRequest
 from ...config.database import get_db, engine, spatial_engine
 from ...security.auth import get_verified_key
 from ...security.rate_limiter import rate_limit
@@ -291,6 +291,54 @@ def create_workspace(
         "visibility": meta.visibility,
         "created_at": meta.created_at.isoformat() if meta.created_at else None,
         "detail": f"Workspace '{display}' created successfully."
+    }
+
+@router.patch(
+    "/{identifier}",
+    dependencies=[Depends(rate_limit("upload"))]
+)
+def update_workspace(
+    identifier: str,
+    body: WorkspaceUpdateRequest,
+    db: Session = Depends(get_db),
+    key = Depends(get_verified_key)
+):
+    """
+    Memperbarui display_name (dan opsional visibility) workspace di database.
+    Nama teknis GeoServer (workspace_name) tidak diubah agar endpoint OGC tetap stabil.
+    """
+    meta = resolve_workspace(db, identifier)
+    if not meta:
+        raise HTTPException(status_code=404, detail=f"Workspace '{identifier}' not found.")
+
+    is_primary = getattr(key, "key_type", None) == ApiKeyType.PRIMARY
+    if not is_primary and meta.api_key_id != getattr(key, "id", None):
+        raise HTTPException(status_code=403, detail="You do not have access to update this workspace.")
+
+    new_display = (body.display_name or "").strip()
+    if not new_display:
+        raise HTTPException(status_code=400, detail="display_name cannot be empty.")
+
+    meta.display_name = new_display
+    if body.visibility in ("private", "public"):
+        meta.visibility = body.visibility
+
+    db.commit()
+    db.refresh(meta)
+
+    hashed_id = encode_id(meta.raw_id) if meta.raw_id is not None else meta.workspace_name
+    return {
+        "success": True,
+        "id": hashed_id,
+        "hashed_id": hashed_id,
+        "raw_id": meta.raw_id,
+        "name": meta.display_name,
+        "display_name": meta.display_name,
+        "workspace_name": meta.workspace_name,
+        "ws_name": meta.workspace_name,
+        "visibility": meta.visibility or "private",
+        "created_at": meta.created_at.isoformat() if meta.created_at else None,
+        "detail": f"Workspace display name updated to '{meta.display_name}'."
     }
 
 @router.delete("/{identifier}")

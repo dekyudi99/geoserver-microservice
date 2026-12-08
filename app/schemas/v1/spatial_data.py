@@ -152,3 +152,11 @@ class RasterClipRequest(BaseModel):
     styled: Optional[bool] = True
     mask_polygon: Optional[List[List[float]]] = None
 
+class WorkspaceUpdateRequest(BaseModel):
+    display_name: str = Field(..., min_length=1, max_length=150, description="Nama tampilan workspace baru")
+    visibility: Optional[str] = Field(None, description="Visibilitas (private/public)")
+
+class LayerUpdateRequest(BaseModel):
+    display_name: str = Field(..., min_length=1, max_length=150, description="Nama tampilan layer baru")
+    layer_kind: Optional[str] = Field(None, description="Opsional: 'raster' atau 'vector'")
+
